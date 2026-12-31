@@ -68,6 +68,7 @@ let mbPlaySession = null;
 const rowCache = new Map(); // key -> { rows, exp }
 const inflight = new Map(); // key -> Promise<rows>
 
+let mbClientIp = null;
 function mbHeaders(referer, token) {
   const h = {
     "User-Agent": MB_UA,
@@ -78,6 +79,10 @@ function mbHeaders(referer, token) {
     "Accept": "application/json",
   };
   if (token) h["Authorization"] = "Bearer " + token;
+  if (mbClientIp) {
+    h["X-Forwarded-For"] = mbClientIp;
+    h["X-Real-IP"] = mbClientIp;
+  }
   return h;
 }
 
@@ -353,19 +358,29 @@ function mbCleanTitle(raw) {
   return { clean: t, seasonNum };
 }
 
+function mbNormTitle(s) {
+  return mbNorm(String(s || "").replace(/&/g, " and "))
+    .replace(/^the/, "").replace(/and/g, "");
+}
+
 function mbPick(subjects, title, isTv, year, season) {
   const want = mbNorm(mbCleanTitle(title).clean);
+  const wantLoose = mbNormTitle(mbCleanTitle(title).clean);
   const wantYear = year ? String(year) : null;
-  return subjects
+  const exact = subjects
     .filter((s) => s.isSeries === isTv)
     .map((s) => ({ s, ...mbCleanTitle(s.title) }))
-    .filter(({ clean }) => mbNorm(clean) === want)
+    .filter(({ clean }) => mbNorm(clean) === want || mbNormTitle(clean) === wantLoose);
+  // Exact-year first; a one-year release-date drift (festival vs
+  // wide release) must not drop MovieBox for the whole title.
+  const yearOk = exact.filter(({ s }) =>
+    isTv || !wantYear || !s.year || s.year === wantYear);
+  const pool = yearOk.length ? yearOk : exact.filter(({ s }) =>
+    !wantYear || !s.year || Math.abs(Number(s.year) - Number(wantYear)) <= 1);
+  return pool
     // TV subjects are per-season ("Squid Game [Hindi] S1"): only the
     // requested season subject, or a season-less subject, may play.
     .filter(({ seasonNum }) => !isTv || seasonNum === null || seasonNum === Number(season))
-    // Movies: exact year. TV season subjects carry the season year,
-    // which differs from the show year after S1, so year only ranks.
-    .filter(({ s }) => isTv || !wantYear || !s.year || s.year === wantYear)
     .sort((a, b) =>
       (mbLanguageOf(b.s.title) === "Hindi") - (mbLanguageOf(a.s.title) === "Hindi") ||
       (b.seasonNum !== null) - (a.seasonNum !== null) ||
@@ -391,11 +406,15 @@ function fmtSize(size) {
     : Math.round(size / 1e6) + " MB";
 }
 
-async function extractRows({ title, year, isTv, season, episode }, debug) {
+async function extractRows({ title, year, isTv, season, episode, clientIp }, debug) {
+  mbClientIp = clientIp || null;
+  if (clientIp) { mbToken = null; mbTokenAt = 0; mbPlaySession = null; }
   const base = String(title).replace(/\s*\(\d{4}\)\s*/g, "").trim() || String(title);
   const subjects = [];
   const seen = new Set();
-  for (const q of [...new Set([title, base, base + " Hindi"])]) {
+  const variants = [title, base, base + " Hindi",
+    base.replace(/&/g, "and"), base.replace(/^the\s+/i, "")];
+  for (const q of [...new Set(variants)]) {
     if (!q) continue;
     const resp = await mbRequest(
       "POST",
@@ -485,6 +504,7 @@ async function getRows(params, fresh, debug) {
     params.isTv ? 1 : 0,
     params.season,
     params.episode,
+    params.clientIp || "",
   ].join("|");
   if (!fresh) {
     const hit = rowCache.get(key);
@@ -526,7 +546,7 @@ async function handle(req) {
   if (url.pathname === "/health" || url.searchParams.get("health") === "1") {
     return json(req, { ok: true, relay: "vercel-moviebox-mint", v: 1 });
   }
-  if (!["/moviebox","/","/api/moviebox"].includes(url.pathname)) {
+  if (!["/moviebox","/","/api/moviebox","/play","/api/play"].includes(url.pathname)) {
     return json(req, { ok: false, error: "not found" }, 404);
   }
   const title = url.searchParams.get("title") || "";
@@ -537,7 +557,38 @@ async function handle(req) {
     isTv: url.searchParams.get("type") === "tv",
     season: Number(url.searchParams.get("season") || 1) || 1,
     episode: Number(url.searchParams.get("episode") || 1) || 1,
+    clientIp: (req.headers.get("x-forwarded-for") || "").split(",")[0].trim() || null,
   };
+  if (url.pathname === "/play" || url.pathname === "/api/play" || url.searchParams.get("play") === "1") {
+    // Same-invocation mint+proxy: CDN sign is bound to mint egress IP,
+    // so mint fresh here (no client IP forwarding) and stream Range back.
+    const wantH = Number(url.searchParams.get("height") || 0);
+    const wantLang = (url.searchParams.get("lang") || "").toLowerCase();
+    const range = req.headers.get("range");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const dbg = [];
+      const rows = await getRows({ ...params, clientIp: null }, attempt > 0, dbg).catch(() => []);
+      const row = rows.find((r) => (!wantH || r.height === wantH) && (!wantLang || r.language.toLowerCase() === wantLang)) || rows[0];
+      if (!row) continue;
+      const up = await fetch(row.url, {
+        headers: { "User-Agent": MB_UA, ...(range ? { Range: range } : {}) },
+        signal: AbortSignal.timeout(25000),
+      }).catch(() => null);
+      dbg.push(`cdn status=${up ? up.status : "fetch-fail"} host=${new URL(row.url).host}`);
+      if (!up || (up.status !== 200 && up.status !== 206)) {
+        if (attempt === 1) return json(req, { ok: false, error: "moviebox proxy failed", debug: dbg }, 502);
+        if (up) { try { await up.body?.cancel(); } catch (_) {} }
+        continue;
+      }
+      const h = { ...corsHeaders(req), "Accept-Ranges": "bytes", "Cache-Control": "no-store", "x-spy-relay": "vercel-moviebox-proxy" };
+      for (const k of ["content-type","content-length","content-range"]) {
+        const v = up.headers.get(k); if (v) h[k] = v;
+      }
+      if (!h["content-type"]) h["content-type"] = "video/mp4";
+      return new Response(req.method === "HEAD" ? null : up.body, { status: up.status, headers: h });
+    }
+    return json(req, { ok: false, error: "moviebox proxy failed" }, 502);
+  }
   const debug = [];
   try {
     const rows = await getRows(
@@ -573,6 +624,15 @@ export default async function vercelHandler(req, res) {
   const response = await handle(request);
   res.statusCode = response.status;
   response.headers.forEach((v, k) => res.setHeader(k, v));
-  res.end(Buffer.from(await response.arrayBuffer()));
+  if (!response.body) { res.end(); return; }
+  const reader = response.body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!res.write(Buffer.from(value))) await new Promise((r) => res.once("drain", r));
+    }
+  } catch (_) { /* client disconnect */ }
+  res.end();
 }
 export { handle };
