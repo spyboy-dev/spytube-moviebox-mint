@@ -1,7 +1,31 @@
 {
   "rewrites": [
-    { "source": "/health", "destination": "/api/moviebox?health=1" },
-    { "source": "/moviebox", "destination": "/api/moviebox" }
+    {
+      "source": "/health",
+      "destination": "/api/moviebox?health=1"
+    },
+    {
+      "source": "/moviebox",
+      "destination": "/api/moviebox"
+    },
+    {
+      "source": "/play",
+      "destination": "/api/moviebox?play=1"
+    },
+    {
+      "source": "/nxsha",
+      "destination": "/api/nxsha"
+    }
   ],
-  "functions": { "api/moviebox.js": { "maxDuration": 30 } }
+  "functions": {
+    "api/moviebox.js": {
+      "maxDuration": 30
+    },
+    "api/nxsha.js": {
+      "maxDuration": 30
+    },
+    "api/hls.js": {
+      "maxDuration": 60
+    }
+  }
 }
